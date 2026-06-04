@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiAnalyze, type AnalyzeResponse } from "../api/api";
+import {
+  LiveDisplaySmoother,
+  type LiveDisplayPoint,
+  type LiveSignalQuality,
+} from "../utils/liveDisplay";
 
 const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
   echoCancellation: false,
@@ -8,14 +13,12 @@ const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
 };
 
 const TIMESLICE_MS = 200;
-/** ~1.2s of recent audio — enough for formants, small enough to stay fast */
-const WINDOW_CHUNKS = 7;
-const ANALYZE_INTERVAL_MS = 500;
+const WINDOW_CHUNKS = 6;
+const ANALYZE_INTERVAL_MS = 550;
 const MIN_BLOB_BYTES = 2000;
 const ANALYZE_TIMEOUT_MS = 6000;
 const MAX_CONSECUTIVE_FAILURES = 4;
 
-/** WebM needs the init segment (first chunk) plus recent media chunks */
 function buildRollingBlob(chunks: Blob[], mimeType: string): Blob | null {
   if (chunks.length === 0) return null;
   if (chunks.length === 1) return new Blob(chunks, { type: mimeType });
@@ -34,7 +37,9 @@ function trimChunks(chunks: Blob[]): Blob[] {
 export const useLiveFormantMonitor = (targetVowel: string) => {
   const [isLive, setIsLive] = useState(false);
   const [sample, setSample] = useState<AnalyzeResponse | null>(null);
+  const [display, setDisplay] = useState<LiveDisplayPoint | null>(null);
   const [trail, setTrail] = useState<{ f1: number; f2: number }[]>([]);
+  const [signalQuality, setSignalQuality] = useState<LiveSignalQuality>("idle");
   const [error, setError] = useState<string | null>(null);
 
   const streamRef = useRef<MediaStream | null>(null);
@@ -45,6 +50,7 @@ export const useLiveFormantMonitor = (targetVowel: string) => {
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const failStreakRef = useRef(0);
+  const smootherRef = useRef(new LiveDisplaySmoother());
   const vowelRef = useRef(targetVowel);
 
   vowelRef.current = targetVowel;
@@ -68,7 +74,9 @@ export const useLiveFormantMonitor = (targetVowel: string) => {
     chunksRef.current = [];
     busyRef.current = false;
     failStreakRef.current = 0;
+    smootherRef.current.reset();
     setIsLive(false);
+    setSignalQuality("idle");
   }, []);
 
   const tickAnalyze = useCallback(async () => {
@@ -95,10 +103,21 @@ export const useLiveFormantMonitor = (targetVowel: string) => {
       failStreakRef.current = 0;
       setSample(result);
       setError(null);
-      setTrail((prev) => {
-        const next = [...prev, { f1: result.norm_f1, f2: result.norm_f2 }];
-        return next.slice(-8);
-      });
+
+      const point = smootherRef.current.push(result);
+      if (point) {
+        setDisplay(point);
+        setSignalQuality(point.quality);
+        if (point.quality === "good") {
+          setTrail((prev) => {
+            const next = [...prev, { f1: point.norm_f1, f2: point.norm_f2 }];
+            return next.slice(-5);
+          });
+        }
+      } else {
+        setSignalQuality(result.quality === "weak" ? "weak" : "noisy");
+      }
+
       chunksRef.current = trimChunks(chunksRef.current);
     } catch (e) {
       if (!isLiveRef.current || controller.signal.aborted) return;
@@ -109,7 +128,7 @@ export const useLiveFormantMonitor = (targetVowel: string) => {
       }
       if (failStreakRef.current >= MAX_CONSECUTIVE_FAILURES) {
         setError(
-          "Live feedback stalled — tap Stop, then Start again. (This was a bug with long recordings; it should stay responsive now.)",
+          "Live feedback stalled — tap Stop, then Start again.",
         );
       }
     } finally {
@@ -121,7 +140,10 @@ export const useLiveFormantMonitor = (targetVowel: string) => {
   const startLive = useCallback(async () => {
     setError(null);
     setSample(null);
+    setDisplay(null);
     setTrail([]);
+    smootherRef.current.reset();
+    setSignalQuality("idle");
     failStreakRef.current = 0;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -156,14 +178,19 @@ export const useLiveFormantMonitor = (targetVowel: string) => {
   useEffect(() => {
     if (!isLive) return;
     setSample(null);
+    setDisplay(null);
     setTrail([]);
+    smootherRef.current.reset();
+    setSignalQuality("idle");
     failStreakRef.current = 0;
   }, [targetVowel, isLive]);
 
   return {
     isLive,
     sample,
+    display,
     trail,
+    signalQuality,
     error,
     startLive,
     stopLive,

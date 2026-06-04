@@ -12,6 +12,7 @@ interface VowelSpaceProps {
   userTrail?: { f1: number; f2: number }[];
   showTargetZone?: boolean;
   zoneRadius?: number;
+  userDotMuted?: boolean;
 }
 
 export const VowelSpaceChart: React.FC<VowelSpaceProps> = ({
@@ -24,6 +25,7 @@ export const VowelSpaceChart: React.FC<VowelSpaceProps> = ({
   userTrail = [],
   showTargetZone = false,
   zoneRadius = 0.35,
+  userDotMuted = false,
 }) => {
   const svgRef = useRef<SVGSVGElement>(null);
 
@@ -174,8 +176,9 @@ export const VowelSpaceChart: React.FC<VowelSpaceProps> = ({
       g.append("circle")
         .attr("cx", xScale(userF2))
         .attr("cy", yScale(userF1))
-        .attr("r", 9)
-        .attr("fill", "#f43f5e")
+        .attr("r", userDotMuted ? 7 : 9)
+        .attr("fill", userDotMuted ? "#fb7185" : "#f43f5e")
+        .attr("fill-opacity", userDotMuted ? 0.45 : 1)
         .attr("stroke", "#fff")
         .attr("stroke-width", 2);
 
@@ -198,6 +201,7 @@ export const VowelSpaceChart: React.FC<VowelSpaceProps> = ({
     userTrail,
     showTargetZone,
     zoneRadius,
+    userDotMuted,
   ]);
 
   return (

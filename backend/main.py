@@ -60,6 +60,9 @@ class AnalyzeResponse(BaseModel):
     target_norm_f1: float
     target_norm_f2: float
     proximity: Literal["on_target", "close", "far"]
+    stable: bool
+    peak_intensity_db: float
+    quality: Literal["good", "weak", "noisy"]
 
 
 class DrillResponse(BaseModel):
@@ -199,6 +202,59 @@ class AudioProcessor:
             )
 
         return float(f1), float(f2)
+
+    def extract_formants_for_live(
+        self, data: np.ndarray, samplerate: int
+    ) -> tuple[float, float, float, bool]:
+        """Median formants over loud frames — ignores fading breath tail in the buffer."""
+        snd = parselmouth.Sound(data, sampling_frequency=samplerate)
+        intensity = snd.to_intensity()
+        times = np.array(intensity.xs())
+        levels = intensity.values[0]
+        valid = ~np.isnan(levels)
+        if not np.any(valid):
+            raise ValueError("No detectable voicing — speak a bit louder.")
+
+        peak_db = float(np.nanmax(levels))
+        loud_cutoff = float(np.nanpercentile(levels[valid], 72))
+        loud_times = times[valid & (levels >= loud_cutoff)]
+
+        formants = snd.to_formant_burg(
+            time_step=self.time_step,
+            max_number_of_formants=self.num_formants,
+            maximum_formant=self.max_formant,
+        )
+
+        f1_vals, f2_vals = [], []
+        for t in loud_times:
+            f1 = formants.get_value_at_time(1, t)
+            f2 = formants.get_value_at_time(2, t)
+            if not np.isnan(f1) and not np.isnan(f2):
+                f1_vals.append(f1)
+                f2_vals.append(f2)
+
+        if len(f1_vals) < 2:
+            max_index = int(np.argmax(levels))
+            max_time = times[max_index]
+            f1 = formants.get_value_at_time(1, max_time)
+            f2 = formants.get_value_at_time(2, max_time)
+            if np.isnan(f1) or np.isnan(f2):
+                raise ValueError(
+                    "Could not extract formants. Audio may be silent or too noisy."
+                )
+            f1_vals, f2_vals = [float(f1)], [float(f2)]
+
+        # Reject dying sustains: quiet peak or formants wildly scattered
+        f1_spread = float(np.std(f1_vals))
+        f2_spread = float(np.std(f2_vals))
+        stable = (
+            peak_db >= 58.0
+            and len(f1_vals) >= 3
+            and f1_spread < 120.0
+            and f2_spread < 350.0
+        )
+
+        return float(np.median(f1_vals)), float(np.median(f2_vals)), peak_db, stable
 
 
 def convert_to_wav(file_bytes: bytes) -> bytes:
@@ -623,15 +679,45 @@ class VowelEngine:
         )
 
     def analyze_live(self, file_bytes: bytes, target_vowel: str) -> AnalyzeResponse:
-        (
-            euclidean_score,
-            raw_f1,
-            raw_f2,
-            norm_f1,
-            norm_f2,
-            target_norm_f1,
-            target_norm_f2,
-        ) = self._analyze_audio(file_bytes, target_vowel)
+        if target_vowel not in ENGLISH_VOWELS:
+            raise ValueError(f"Unknown vowel '{target_vowel}'.")
+
+        calib = self._require_calibration()
+        mu_f1, sigma_f1 = calib["mu_f1"], calib["sigma_f1"]
+        mu_f2, sigma_f2 = calib["mu_f2"], calib["sigma_f2"]
+
+        spec = ENGLISH_VOWELS[target_vowel]
+        target_f1_hz, target_f2_hz = spec["f1_hz"], spec["f2_hz"]
+        target_norm_f1, target_norm_f2 = normalize_formants(
+            target_f1_hz,
+            target_f2_hz,
+            mu_f1,
+            sigma_f1,
+            mu_f2,
+            sigma_f2,
+        )
+
+        data, sr = self.parse_audio_bytes(file_bytes)
+        if len(data) / sr < 0.12:
+            raise ValueError("Audio too short — hold the vowel a bit longer.")
+
+        raw_f1, raw_f2, peak_db, stable = self.processor.extract_formants_for_live(
+            data, sr
+        )
+        norm_f1, norm_f2 = normalize_formants(
+            raw_f1, raw_f2, mu_f1, sigma_f1, mu_f2, sigma_f2
+        )
+        euclidean_score = float(
+            np.linalg.norm([norm_f1 - target_norm_f1, norm_f2 - target_norm_f2])
+        )
+
+        if not stable:
+            quality: Literal["good", "weak", "noisy"] = (
+                "weak" if peak_db < 58.0 else "noisy"
+            )
+        else:
+            quality = "good"
+
         return AnalyzeResponse(
             euclidean_score=euclidean_score,
             raw_f1=raw_f1,
@@ -641,6 +727,9 @@ class VowelEngine:
             target_norm_f1=target_norm_f1,
             target_norm_f2=target_norm_f2,
             proximity=proximity_from_score(euclidean_score),
+            stable=stable,
+            peak_intensity_db=peak_db,
+            quality=quality,
         )
 
     def process_drill(

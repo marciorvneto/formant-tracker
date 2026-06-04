@@ -34,6 +34,9 @@ export interface AnalyzeResponse {
   target_norm_f1: number;
   target_norm_f2: number;
   proximity: Proximity;
+  stable: boolean;
+  peak_intensity_db: number;
+  quality: "good" | "weak" | "noisy";
 }
 
 export interface DrillResponse {
