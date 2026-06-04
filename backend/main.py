@@ -7,7 +7,9 @@ import parselmouth
 import soundfile as sf
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from pydub import AudioSegment
 
 
 # --- Models ---
@@ -39,44 +41,35 @@ class AudioProcessor:
         self.num_formants = num_formants
 
     def extract_formants(
-        self, audio_data: np.ndarray, sample_rate: int
-    ) -> Tuple[Optional[float], Optional[float]]:
-        try:
-            # Parselmouth expects shape (n_channels, n_samples)
-            if len(audio_data.shape) > 1:
-                audio_data = audio_data.T
-            else:
-                audio_data = np.reshape(audio_data, (1, -1))
+        self, data: np.ndarray, samplerate: int, *args, **kwargs
+    ) -> tuple[float, float]:
+        # 1. Load the numpy array and samplerate into Parselmouth
+        # Parselmouth accepts (data, sampling_frequency)
+        snd = parselmouth.Sound(data, samplerate)
 
-            snd = parselmouth.Sound(audio_data, sampling_frequency=sample_rate)
+        # 2. Extract Intensity to find the vowel nucleus
+        intensity = snd.to_intensity()
+        intensity_array = intensity.values[0]
+        max_index = np.argmax(intensity_array)
+        max_time = intensity.xs()[max_index]
 
-            intensity = snd.to_intensity()
-            peak_time = intensity.get_time_from_frame_number(
-                intensity.get_frame_number_of_maximum()
+        # 3. Extract Formants
+        formants = snd.to_formant_burg(
+            time_step=self.time_step,
+            max_number_of_formants=self.num_formants,
+            maximum_formant=self.max_formant,
+        )
+
+        # 4. Sample F1 and F2
+        f1 = formants.get_value_at_time(1, max_time)
+        f2 = formants.get_value_at_time(2, max_time)
+
+        if np.isnan(f1) or np.isnan(f2):
+            raise ValueError(
+                "Could not extract formants. Audio may be silent or too noisy."
             )
 
-            window_start = max(0, peak_time - 0.025)
-            window_end = min(snd.get_total_duration(), peak_time + 0.025)
-            nucleus = snd.extract_part(
-                from_time=window_start, to_time=window_end, preserve_times=True
-            )
-
-            formants = nucleus.to_formant_burg(
-                time_step=self.time_step,
-                maximum_formant=self.max_formant,
-                max_number_of_formants=self.num_formants,
-            )
-
-            f1_array = self._get_formant_trajectory(formants, 1)
-            f2_array = self._get_formant_trajectory(formants, 2)
-
-            if f1_array.size == 0 or f2_array.size == 0:
-                return None, None
-
-            return np.nanmean(f1_array), np.nanmean(f2_array)
-        except Exception as e:
-            print(f"Acoustic tracking error: {e}")
-            return None, None
+        return float(f1), float(f2)
 
     def _get_formant_trajectory(self, formant_obj, formant_number: int) -> np.ndarray:
         times = formant_obj.t_grid()
@@ -84,6 +77,17 @@ class AudioProcessor:
             [formant_obj.get_value_at_time(formant_number, t) for t in times]
         )
         return values[~np.isnan(values)]
+
+
+def convert_to_wav(file_bytes: bytes) -> bytes:
+    """Converts browser webm/mp4 payloads to standard PCM wav in-memory."""
+    # Load the compressed audio bytes
+    audio = AudioSegment.from_file(io.BytesIO(file_bytes))
+
+    # Export as raw wav bytes
+    wav_io = io.BytesIO()
+    audio.export(wav_io, format="wav")
+    return wav_io.getvalue()
 
 
 class VowelTrackerDB:
@@ -184,6 +188,9 @@ class VowelEngine:
     def parse_audio_bytes(self, file_bytes: bytes) -> Tuple[np.ndarray, int]:
         """Converts raw uploaded bytes to numpy array via soundfile."""
         data, samplerate = sf.read(io.BytesIO(file_bytes))
+        # soundfile returns (frames, channels); Parselmouth wants mono 1D
+        if data.ndim > 1:
+            data = data.mean(axis=1)
         return data, samplerate
 
     def run_calibration(
@@ -255,6 +262,15 @@ class VowelEngine:
 
 # --- FastAPI Application ---
 app = FastAPI(title="Phonetic Vowel Tracker API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],  # Vite's default local port
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 engine = VowelEngine()
 
 
@@ -265,14 +281,18 @@ async def api_calibrate(
     file_a: UploadFile = File(...),
 ):
     try:
+        # Convert incoming browser blobs to .wav before passing to the engine
         anchors = {
-            "i": await file_i.read(),
-            "u": await file_u.read(),
-            "a": await file_a.read(),
+            "i": convert_to_wav(await file_i.read()),
+            "u": convert_to_wav(await file_u.read()),
+            "a": convert_to_wav(await file_a.read()),
         }
         result = engine.run_calibration(anchors)
         return result
     except Exception as e:
+        print(
+            f"Calibration Error: {e}"
+        )  # Add this to see the exact trace in your terminal
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -284,10 +304,12 @@ async def api_drill(
     target_f2: float = Form(...),
 ):
     try:
-        file_bytes = await audio.read()
+        # Convert incoming browser blob to .wav
+        file_bytes = convert_to_wav(await audio.read())
         result = engine.process_drill(file_bytes, target_vowel, (target_f1, target_f2))
         return result
     except Exception as e:
+        print(f"Drill Error: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 

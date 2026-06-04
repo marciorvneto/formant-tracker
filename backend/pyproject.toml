@@ -3,14 +3,21 @@ name = "backend"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.13, <3.14"
 dependencies = [
+    "audioop-lts>=0.2.2",
     "fastapi>=0.136.3",
     "numpy>=2.4.6",
     "pandas>=3.0.3",
     "praat-parselmouth>=0.4.7",
     "pydantic>=2.13.4",
+    "pydub>=0.25.1",
     "python-multipart>=0.0.31",
     "soundfile>=0.13.1",
     "uvicorn>=0.49.0",
+]
+
+[tool.uv]
+environments = [
+    "sys_platform == 'linux'"
 ]
